@@ -7,6 +7,23 @@ from pydantic_settings import BaseSettings
 from unity.utils.base_config import FileConfig
 
 
+class Sampler(StrEnum):
+    STAN = "stan"
+    NUMPYRO = "numpyro"
+
+
+# Registry of supported model families and, for each, which sampler backends
+# implement it and the corresponding file in the models directory. Add a new
+# model here (e.g. a UNITY 1.5/1.7 likelihood) as a new top-level key; it need
+# not support every sampler.
+SUPPORTED_MODELS: dict[str, dict[Sampler, str]] = {
+    "unity_1.8": {
+        Sampler.STAN: "unity_1.8.stan",
+        Sampler.NUMPYRO: "unity_1_8_numpyro.py",
+    },
+}
+
+
 class CosmologyModel(StrEnum):
     OM = "om"
     BINNED_MU = "binned_mu"
@@ -97,13 +114,39 @@ class Config(FileConfig):
     cosmology_model: CosmologyModel = Field(
         default=CosmologyModel.OM_W0_WA, description="Cosmology model to use for fitting."
     )
-    fit_model: str = Field(default="unity_1.8.stan", description="Stan model file in the models directory.")
+    fit_model: str = Field(
+        default="unity_1.8",
+        description="Model family/likelihood to fit, e.g. 'unity_1.8'. See SUPPORTED_MODELS in config.py "
+        "for the full set of models and which samplers implement each.",
+    )
+    sampler: Sampler = Field(
+        default=Sampler.STAN,
+        description="Sampling backend to use for `fit_model`: 'stan' (CmdStanPy/NUTS) or 'numpyro' "
+        "(JAX/NumPyro port). Not every model supports every sampler; an unsupported combination fails "
+        "at startup with the list of samplers that model does support.",
+    )
     iterations: int = Field(default=1000, ge=1, description="Number of iterations for MCMC.")
     warmup_iterations: int = Field(default=200, ge=1, description="Number of warmup iterations for MCMC.")
     refresh_iterations: int = Field(
         default=5, ge=0, description="Number of iterations between progress updates for MCMC. 0 to turn off."
     )
     num_chains: int = Field(default=4, ge=1, description="Number of chains for MCMC.")
+
+    #! NumPyro sampler config (only used when sampler == "numpyro")
+    jax_device: str | None = Field(
+        default=None,
+        description='JAX platform for NumPyro sampling, e.g. "cpu" or "cuda". None uses the JAX '
+        "default (GPU if visible, else CPU). Applied via JAX_PLATFORMS before JAX initializes.",
+    )
+    chain_method: Literal["parallel", "sequential", "vectorized"] = Field(
+        default="parallel",
+        description="NumPyro chain execution. parallel: one XLA device per chain (on CPU the host is "
+        "split into num_chains devices). vectorized: all chains batched on one device — near-free on "
+        "GPU. sequential: chains one after another.",
+    )
+    sampling_seed: int | None = Field(
+        default=None, description="PRNG seed for NumPyro sampling. None draws a fresh random seed."
+    )
     ### TODO (TJH): This feature is broken. Only runs when set to true. If False, the draws cannot be saved.
     ### File "/Users/taylorhoyt/code/unity_sam/union3/src/union3/models/models.py", line 275, in fit
     ### df = fit.draws_pd(vars=columns)
@@ -114,7 +157,20 @@ class Config(FileConfig):
     extra_single_dimension_parameters_only: bool = Field(
         default=True, description="Whether to only save extra single-dimension parameters."
     )
+    extra_vector_parameters_to_save: list[str] = Field(
+        default_factory=list,
+        description="Vector parameters kept in the saved draws even when extra_single_dimension_parameters_only "
+        "is True, e.g. ['mu_zbins'] for a binned-mu distance release. An empty list (the default) leaves the "
+        "saved columns byte-identical to before this option existed. This does NOT enable the per-SN latents "
+        "dump, which is still gated on extra_single_dimension_parameters_only being False.",
+    )
     max_params_to_save: int = Field(default=1000, ge=1, description="Maximum number of parameters to save from MCMC.")
+    write_mu_matrix: bool = Field(
+        default=False,
+        description="Write the packed binned-distance-modulus data-release products next to the chains: "
+        "mu_mat.fits (legacy layout, see unity.mu_matrix), mu_binned.ecsv, and the covariance. Requires "
+        "cosmology_model='binned_mu' and 'mu_zbins' in extra_vector_parameters_to_save.",
+    )
     do_host_mass: bool = Field(default=True, description="Whether to include host mass step correction.")
     fix_omega_m: bool = Field(default=False, description="Whether to fix Omega_m during fitting to 0.3.")
     MB_by_sample: bool = Field(default=False, description="Whether to fit for different absolute magnitude by sample.")
@@ -167,19 +223,25 @@ class Config(FileConfig):
     )
     threeD_unexplained: bool = Field(default=True, description="TODO: ask david")
     do_two_alpha_beta: bool = Field(default=True, description="Whether to fit for two alpha and beta values.")
+    ordered_beta: bool = Field(
+        default=True,
+        description="Enforce the beta_B < beta_R identifiability constraint (two-beta mode only). The blue/red "
+        "color decomposition admits a spurious label-swapped mode (beta_R ~ 0, beta_B ~ 3.45, fake ~0.11 mag "
+        "mass step) that traps ~1/4 of chains; ordering the slopes excludes it structurally without changing "
+        "the main-mode posterior. Set false to reproduce the unconstrained published parameter space exactly.",
+    )
 
     @property
     def model_path(self) -> Path:
-        return self.model_dir() / self.fit_model
+        return self.model_dir() / SUPPORTED_MODELS[self.fit_model][self.sampler]
 
     @classmethod
     def model_dir(cls):
         return Path(__file__).parent / "models"
 
     @field_validator("fit_model")
-    def validate_stan_model(cls, v: str) -> str:
-        names = [p.name for p in cls.model_dir().glob("*")]
-        assert v in names, f"Model {v} not found in models directory, options are {names}"
+    def validate_fit_model(cls, v: str) -> str:
+        assert v in SUPPORTED_MODELS, f"Model '{v}' not recognized. Supported models: {list(SUPPORTED_MODELS)}"
         return v
 
     @field_validator("electron_scattering_tau")
@@ -201,6 +263,13 @@ class Config(FileConfig):
 
     @model_validator(mode="after")
     def validate_model(self) -> Self:
+        supported_samplers = SUPPORTED_MODELS[self.fit_model]
+        assert self.sampler in supported_samplers, (
+            f"Model '{self.fit_model}' is not supported with sampler '{self.sampler}'. "
+            f"Try rerunning with sampler set to one of: {', '.join(s.value for s in supported_samplers)}."
+        )
+        assert self.model_path.exists(), f"Model file {self.model_path} does not exist."
+
         self.output_dir.mkdir(parents=True, exist_ok=True)
 
         assert self.data_dir.exists(), f"Data directory {self.data_dir} does not exist."
@@ -215,4 +284,16 @@ class Config(FileConfig):
         assert (
             self.cosmology_model != CosmologyModel.BINNED_MU_COMOVING_INTERPOLATION
         ), "BINNED_MU_COMOVING_INTERPOLATION is deprecated for now."
+
+        if self.write_mu_matrix:
+            # Any other cosmology model makes _get_redshift_bins return the trivial single-bin
+            # fallback, which would silently emit a 2x2 matrix instead of failing.
+            assert self.cosmology_model == CosmologyModel.BINNED_MU, (
+                "write_mu_matrix requires cosmology_model='binned_mu'; "
+                f"got '{self.cosmology_model}', which produces a single trivial redshift bin."
+            )
+            assert "mu_zbins" in self.extra_vector_parameters_to_save, (
+                "write_mu_matrix needs the binned distance moduli in the saved draws: add "
+                "'mu_zbins' to extra_vector_parameters_to_save."
+            )
         return self
