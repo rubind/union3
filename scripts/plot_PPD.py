@@ -94,7 +94,7 @@ for observed in np.arange(95, 106, 1):
 
 
     
-def bin_by_color(all_processed_data, bin_par, n_bins, standard_alpha, standard_beta):
+def bin_by_color(all_processed_data, bin_par, n_bins, standard_alpha, standard_beta, defer_save=False):
     plt.figure(figsize = (12, 4))
 
 
@@ -164,6 +164,9 @@ def bin_by_color(all_processed_data, bin_par, n_bins, standard_alpha, standard_b
     #plt.errorbar(10, 10, xerr = 1, yerr = 1, fmt = 'o')
     plt.legend(loc = 'best')
     
+    if defer_save:
+        return plt.gcf()
+
     plt.savefig("HR_bin_by_" + bin_par + "_bins=%02i.pdf" % n_bins, bbox_inches = 'tight')
     plt.close()
     
@@ -696,6 +699,130 @@ def bin_by_percentile(all_processed_data, key_to_bin, percentile_edges, ylabel, 
 
 
     
+
+def plot_hr_shared(run_dirs, bin_mode="read", seed=0):
+    """Regenerate only HR plots, with common limits per (parameter, bin count).
+
+    Run directories must contain PPD.pickle and exactly one inputs_*.pickle.
+    Existing bin edges are read by default. A fixed, local RNG makes the 1000
+    retained draws per SN reproducible without changing the legacy RNG state.
+    """
+    import os
+    import glob
+    import json
+    from matplotlib.transforms import nonsingular
+
+    global pwd, read_or_write
+    old_cwd, old_pwd = os.getcwd(), pwd
+    old_mode = globals().get("read_or_write")
+    run_dirs = [os.path.abspath(path) for path in run_dirs]
+    if len(set(run_dirs)) != len(run_dirs):
+        raise ValueError("Run directories must be distinct")
+    inputs = []
+    for directory in run_dirs:
+        matches = glob.glob(os.path.join(directory, "inputs_*.pickle"))
+        if len(matches) != 1:
+            raise ValueError("Expected exactly one inputs_*.pickle in " + directory)
+        inputs.append(matches[0])
+    figures = {}
+    try:
+        read_or_write = bin_mode
+        for directory, input_path in zip(run_dirs, inputs):
+            os.chdir(directory)
+            pwd = directory
+            with gzip.open(input_path, "rb") as stream:
+                _, data, _ = pickle.load(stream)
+            print("Loading", os.path.join(directory, "PPD.pickle"), flush=True)
+            with open("PPD.pickle", "rb") as stream:
+                ppd = pickle.load(stream)
+            processed = {key: {"per_z": [], "tmp_c_obs": [],
+                               "tmp_c_PPD_found": []}
+                         for key in ("c", "x1", "mBstandard")}
+            rng = np.random.RandomState(seed)
+            for sn, draws in enumerate(ppd["obs_mBx1c"]):
+                if len(draws) == 0:
+                    continue  # Same outlier exclusion as the legacy path.
+                draws = np.asarray(draws)
+                found = np.where(ppd["found"][sn])[0]
+                if len(found) == 0:
+                    raise ValueError("No found PPD draws for SN %i in %s" % (sn, directory))
+                chosen = rng.randint(len(found), size=1000)
+                rng.randint(len(draws), size=1000)  # Match legacy sampling order.
+                selected = draws[found[chosen]]
+                model_mu = np.asarray(ppd["model_mu"][sn])[found]
+                observed = np.asarray(data["obs_mBx1c"][sn], dtype=float).copy()
+                observed[0] -= np.median(model_mu)
+                values = {
+                    "c": (observed[2], selected[:, 2]),
+                    "x1": (observed[1], selected[:, 1]),
+                    "mBstandard": (observed[0] + 0.12*observed[1] - 2.2*observed[2],
+                                   selected[:, 0] - model_mu[chosen]
+                                   + 0.12*selected[:, 1] - 2.2*selected[:, 2]),
+                }
+                for key, (obs, prediction) in values.items():
+                    processed[key]["per_z"].append(data["redshifts"][sn])
+                    processed[key]["tmp_c_obs"].append(obs)
+                    processed[key]["tmp_c_PPD_found"].append(prediction)
+            del ppd, data
+            for fields in processed.values():
+                for key in fields:
+                    fields[key] = np.asarray(fields[key])
+            for n_bins in (10, 20, 30):
+                for parameter in ("c", "x1"):
+                    fig = bin_by_color(processed, parameter, n_bins, 0.12, 2.2,
+                                       defer_save=True)
+                    figures.setdefault((parameter, n_bins), []).append((directory, fig))
+            del processed
+
+        report = {"run_dirs": run_dirs, "seed": seed, "bin_mode": bin_mode,
+                  "limits": {}}
+        for (parameter, n_bins), entries in figures.items():
+            axes = [ax for _, fig in entries for ax in fig.axes]
+            limits = []
+            for dimension in (0, 1):
+                # dataLim includes plotted markers AND error-bar endpoints.
+                bounds = np.asarray([ax.dataLim.intervalx if dimension == 0
+                                     else ax.dataLim.intervaly for ax in axes])
+                finite = bounds[np.isfinite(bounds)]
+                if finite.size == 0:
+                    raise ValueError("No finite plotted data for %s, %i bins" % (parameter, n_bins))
+                lo, hi = nonsingular(finite.min(), finite.max(), expander=0.05)
+                pad = 0.05 * (hi - lo)
+                limits.append([float(lo - pad), float(hi + pad)])
+            name = "HR_bin_by_%s_bins=%02i" % (parameter, n_bins)
+            report["limits"][name] = dict(xlim=limits[0], ylim=limits[1])
+            for directory, fig in entries:
+                for ax in fig.axes:
+                    ax.set_xlim(limits[0])
+                    ax.set_ylim(limits[1])
+                    assert list(ax.get_xlim()) == limits[0]
+                    assert list(ax.get_ylim()) == limits[1]
+                fig.savefig(os.path.join(directory, name + ".pdf"), bbox_inches="tight")
+                plt.close(fig)
+            print(name, report["limits"][name], flush=True)
+        for directory in run_dirs:
+            with open(os.path.join(directory, "HR_bin_by_shared_limits.json"), "w") as stream:
+                json.dump(report, stream, indent=2, allow_nan=False)
+    finally:
+        for entries in figures.values():
+            for _, fig in entries:
+                plt.close(fig)
+        os.chdir(old_cwd)
+        pwd, read_or_write = old_pwd, old_mode
+
+
+if len(sys.argv) > 1 and sys.argv[1] == "--hr-shared":
+    import argparse
+    parser = argparse.ArgumentParser(description="Plot HR comparisons with shared axes only")
+    parser.add_argument("run_dirs", nargs="+", help="Directories with PPD.pickle and inputs_*.pickle")
+    parser.add_argument("--bins", choices=("read", "write"), default="read")
+    parser.add_argument("--seed", type=int, default=0)
+    args = parser.parse_args(sys.argv[2:])
+    if len(args.run_dirs) < 2:
+        parser.error("--hr-shared requires at least two run directories")
+    plot_hr_shared(args.run_dirs, args.bins, args.seed)
+    sys.exit(0)
+
 
 input_fl = sys.argv[1]
 read_or_write = sys.argv[2] # For binning, write to file, or read from file
